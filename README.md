@@ -125,13 +125,32 @@ If the script can't parse the payload at all, it exits quietly and Claude Code
 falls back to its own default, because a status line that fails is worth less
 than no status line.
 
+## Context files
+
+Each statusline input with a valid session id and context reading publishes
+`~/.claude/ctx/<session_id>.json`. With `HERDR_PANE_ID` set to a valid pane id
+(such as `wAb:p1`), it also replaces `~/.claude/ctx/by-pane/<pane_id>.json`.
+All seats share this location, independently of `CLAUDE_CONFIG_DIR`.
+
+The record has `session_id`, `pane_id`, `percent`, `raw_percent`, `tokens`,
+`context_window_size` and `time` (ISO UTC). `percent` uses the same calculation
+as the displayed bar; `raw_percent` is the unscaled window usage and `tokens`
+is its estimated token count. The usable-window percentage is not the raw
+percentage used by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`.
+
+Writes replace each file atomically with user-only permissions. Invalid payloads
+publish nothing; disk failures leave the display working. The timestamp changes
+only when the statusline receives input. A quiet session's old record can still
+be accurate, so consumers should combine age with activity when raising alerts.
+
 ## Tests
 
 ```
-node --test
+node --test test.js
+python3 test_context.py
 ```
 
-No dependencies, and no running session needed. `render()` is a pure function of
+No packages or running session needed. Writer tests use Python 3 and temporary homes. `render()` is a pure function of
 the payload, the clock and the environment, and the process only touches stdin,
 the clock and the disk inside `main()`.
 
