@@ -17,6 +17,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
+const { randomUUID } = require('crypto');
 
 const DIM = '\x1b[2m';
 const OFF = '\x1b[0m';
@@ -68,20 +70,32 @@ function expiresIn(resetsAt, now = Date.now() / 1000) {
 // Claude Code reserves a slice of the window for auto-compaction, so the raw
 // percentage never reaches 100. This rescales onto what is actually usable:
 // 100% means "out of room now", not "out of room eventually".
-function contextSegment(cw, { env = process.env, drop = DROP_NOTHING } = {}) {
+// Both the display and the context file use this calculation. raw_percent is
+// also kept because the usable-window bar is not Claude's raw window scale.
+function contextReading(cw, env = process.env) {
   const remaining = cw.remaining_percentage;
-  if (remaining == null) return null;
-
+  if (typeof remaining !== 'number' || !Number.isFinite(remaining)
+      || remaining < 0 || remaining > 100) return null;
   const totalTokens = cw.context_window_size || cw.total_tokens || 1_000_000;
+  if (!Number.isFinite(totalTokens) || totalTokens <= 0) return null;
   const compactWindow = Number.parseInt(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || '0', 10);
   const reservedPercent = compactWindow > 0
     ? Math.min(100, Math.max(0, (1 - compactWindow / totalTokens) * 100))
     : 16.5;
   const usableRemaining = Math.max(
-    0,
-    ((remaining - reservedPercent) / (100 - reservedPercent)) * 100,
+    0, ((remaining - reservedPercent) / (100 - reservedPercent)) * 100,
   );
-  const used = Math.max(0, Math.min(100, Math.round(100 - usableRemaining)));
+  const percent = Math.max(0, Math.min(100, Math.round(100 - usableRemaining)));
+  if (!Number.isFinite(percent)) return null;
+  const raw_percent = 100 - remaining;
+  return { percent, raw_percent, tokens: Math.round(totalTokens * raw_percent / 100),
+    context_window_size: totalTokens };
+}
+
+function contextSegment(cw, { env = process.env, drop = DROP_NOTHING } = {}) {
+  const reading = contextReading(cw, env);
+  if (!reading) return null;
+  const used = reading.percent;
 
   const filled = Math.floor(used / 10);
   // Dropping the glyphs keeps the percentage AND its colour, so a full window
@@ -181,6 +195,34 @@ function seatName(env = process.env) {
   return null;
 }
 
+// Each target is replaced atomically: readers see the old complete record or
+// the new one. All seats share ~/.claude/ctx, independent of CLAUDE_CONFIG_DIR.
+// An unavailable disk must never cost the status line. A failed write leaves
+// the previous timestamp in place so ctx.sh reports it as stale.
+function writeContext(data, { env = process.env, now = new Date() } = {}) {
+  const reading = contextReading(data.context_window || {}, env);
+  const session = data.session_id;
+  if (!reading || typeof session !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(session)) return;
+  const pane = env.HERDR_PANE_ID;
+  const validPane = typeof pane === 'string' && /^[A-Za-z0-9]+:p[0-9]+$/.test(pane);
+  const record = { session_id: session, pane_id: validPane ? pane : null,
+    ...reading, time: now.toISOString() };
+  const root = path.join(env.HOME || os.homedir(), '.claude', 'ctx');
+  const targets = [path.join(root, `${session}.json`)];
+  if (validPane) targets.push(path.join(root, 'by-pane', `${pane}.json`));
+  for (const target of targets) {
+    let temporary;
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify(record) + '\n', { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temporary, target);
+    } catch {
+      if (temporary) { try { fs.unlinkSync(temporary); } catch {} }
+    }
+  }
+}
+
 // A status line that fails is worth less than no status line at all, so every
 // failure here (bad JSON, a payload shaped differently, a slow pipe) exits
 // quietly and leaves Claude Code's own default in place.
@@ -193,7 +235,10 @@ function main() {
   process.stdin.on('end', () => {
     clearTimeout(timeout);
     try {
-      process.stdout.write(fit(JSON.parse(input), { seat: seatName() }));
+      const data = JSON.parse(input);
+      const line = fit(data, { seat: seatName() });
+      writeContext(data);
+      process.stdout.write(line);
     } catch {
       process.exit(0);
     }
@@ -201,7 +246,7 @@ function main() {
 }
 
 module.exports = {
-  compact, contextSegment, costSegment, expiresIn, fit, modelSegment,
+  contextReading, writeContext, compact, contextSegment, costSegment, expiresIn, fit, modelSegment,
   quotaSegment, ramp, render, seatName, width, TRIMS,
 };
 
